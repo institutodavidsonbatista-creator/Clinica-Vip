@@ -1,0 +1,1361 @@
+diff --git a/.env.example b/.env.example
+new file mode 100644
+index 0000000..f557e97
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,13 @@
++# Production Stripe (replace with live keys)
++STRIPE_SECRET_KEY=sk_live_xxx
++STRIPE_WEBHOOK_SECRET=whsec_live_xxx
++STRIPE_PRICE_CLINIC_MONTHLY=price_live_xxx
++STRIPE_PRICE_USER_MONTHLY=price_live_user_xxx
++
++# App
++APP_URL=https://your-domain.com
++NEXTAUTH_SECRET=replace_with_nextauth_secret
++
++# Database (Postgres recommended for production). Provide your production DATABASE_URL.
++# Example: postgresql://user:pass@host:5432/dbname
++DATABASE_URL=postgresql://user:pass@host:5432/clinica_vip_db
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..33bc725
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,13 @@
++# Clínica VIP — SaaS skeleton (Billing + Stripe module)
++
++This archive contains a minimal Next.js (App Router) project skeleton with:
++- Tailwind CSS (dark premium theme styles)
++- Prisma schema (Postgres recommended; fallback to SQLite possible)
++- Stripe module: checkout endpoint and webhook handler
++- Billing page (/dashboard/billing) and BuyPlanButton component
++
++IMPORTANT:
++- Replace `.env` values with your LIVE Stripe keys and production DATABASE_URL.
++- Configure a Stripe webhook endpoint: https://YOUR_DOMAIN/api/stripe/webhook and copy the signing secret into STRIPE_WEBHOOK_SECRET.
++- Run `npm install`, then `npx prisma migrate dev --name init` and `npm run dev`.
++
+diff --git a/README_SAAS.md b/README_SAAS.md
+new file mode 100644
+index 0000000..cc24b84
+--- /dev/null
++++ b/README_SAAS.md
+@@ -0,0 +1,32 @@
++# README_SAAS
++
++Checklist first-run:
++
++- Configurar variáveis de ambiente (.env):
++  - DATABASE_URL=postgres://user:pass@host:5432/db
++  - STRIPE_SECRET_KEY=sk_test_xxx
++  - STRIPE_WEBHOOK_SECRET=whsec_xxx
++  - INVITE_JWT_SECRET=xxx
++  - FIREBASE_CREDS=./firebase.json (opcional)
++
++- Criar wildcard DNS para subdomínios (*.suasaas.com) apontando para seu load balancer / Cloud Run
++- Configurar Stripe e Webhook URL: https://<your-url>/webhooks/stripe
++- Configurar OAuth Google (para Google Calendar) e preencher CLIENT_ID/SECRET
++- Configurar Twilio/WhatsApp credenciais
++
++Comandos locais:
++
++```powershell
++cd "c:\Users\david\OneDrive\Desktop\clinica vip\saas-server"
++npm ci
++npm run dev
++```
++
++Deploy exemplo (Cloud Run):
++
++```powershell
++gcloud builds submit --tag gcr.io/$PROJECT_ID/saas-server
++gcloud run deploy saas-server --image gcr.io/$PROJECT_ID/saas-server --platform managed --region us-central1 --set-env-vars DATABASE_URL="$DATABASE_URL",STRIPE_SECRET_KEY="$STRIPE_SECRET_KEY"
++```
++
++LGPD checklist e endpoints de export/delete: ver documentação /docs/lgpd.md
+diff --git a/app/api/stripe/checkout/route.ts b/app/api/stripe/checkout/route.ts
+new file mode 100644
+index 0000000..c135e4f
+--- /dev/null
++++ b/app/api/stripe/checkout/route.ts
+@@ -0,0 +1,45 @@
++import { NextResponse } from 'next/server';
++import Stripe from 'stripe';
++import { prisma } from '@/lib/prisma';
++
++const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, { apiVersion: '2024-08-14' });
++
++export async function POST(req: Request) {
++  try {
++    const body = await req.json();
++    const { clinicId, seats = 1, returnUrl } = body;
++    if (!clinicId) return NextResponse.json({ error: 'clinicId required' }, { status: 400 });
++
++    const clinic = await prisma.clinic.findUnique({ where: { id: clinicId } });
++    if (!clinic) return NextResponse.json({ error: 'clinic not found' }, { status: 404 });
++
++    let stripeCustomerId = clinic.stripeCustomerId;
++    if (!stripeCustomerId) {
++      const customer = await stripe.customers.create({ metadata: { clinicId: clinic.id }, name: clinic.name });
++      stripeCustomerId = customer.id;
++      await prisma.clinic.update({ where: { id: clinic.id }, data: { stripeCustomerId } });
++    }
++
++    const priceClinic = process.env.STRIPE_PRICE_CLINIC_MONTHLY!;
++    const priceUser = process.env.STRIPE_PRICE_USER_MONTHLY!;
++    const line_items: Stripe.Checkout.SessionCreateParams.LineItem[] = [];
++    line_items.push({ price: priceClinic, quantity: 1 });
++    const additionalSeats = Math.max(0, seats - 1);
++    if (additionalSeats > 0) line_items.push({ price: priceUser, quantity: additionalSeats });
++
++    const session = await stripe.checkout.sessions.create({
++      mode: 'subscription',
++      payment_method_types: ['card'],
++      customer: stripeCustomerId,
++      line_items,
++      metadata: { clinicId: clinic.id },
++      success_url: (returnUrl ?? process.env.APP_URL) + '/dashboard/billing?session_id={CHECKOUT_SESSION_ID}',
++      cancel_url: (returnUrl ?? process.env.APP_URL) + '/dashboard/billing?canceled=true',
++    });
++
++    return NextResponse.json({ url: session.url });
++  } catch (err) {
++    console.error('checkout error', err);
++    return NextResponse.json({ error: 'internal' }, { status: 500 });
++  }
++}
+diff --git a/app/api/stripe/webhook/route.ts b/app/api/stripe/webhook/route.ts
+new file mode 100644
+index 0000000..b9c1551
+--- /dev/null
++++ b/app/api/stripe/webhook/route.ts
+@@ -0,0 +1,108 @@
++import { NextResponse } from 'next/server';
++import Stripe from 'stripe';
++import { prisma } from '@/lib/prisma';
++
++const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, { apiVersion: '2024-08-14' });
++
++export async function POST(req: Request) {
++  const sig = req.headers.get('stripe-signature') || '';
++  const body = await req.text();
++
++  try {
++    const event = stripe.webhooks.constructEvent(body, sig, process.env.STRIPE_WEBHOOK_SECRET!);
++    console.log('Stripe event:', event.type);
++
++    switch (event.type) {
++      case 'checkout.session.completed': {
++        const session = event.data.object as Stripe.Checkout.Session;
++        const clinicId = session.metadata?.clinicId;
++        const subscriptionId = session.subscription as string | undefined;
++        if (clinicId && subscriptionId) {
++          await prisma.clinic.update({
++            where: { id: clinicId },
++            data: {
++              stripeSubscriptionId: subscriptionId,
++              stripePriceId: session.display_items?.[0]?.price?.id ?? undefined,
++            },
++          });
++        }
++        break;
++      }
++
++      case 'invoice.paid': {
++        const invoice = event.data.object as Stripe.Invoice;
++        const customerId = invoice.customer as string | undefined;
++        if (customerId) {
++          const clinic = await prisma.clinic.findUnique({ where: { stripeCustomerId: customerId } });
++          if (clinic) {
++            await prisma.invoice.create({
++              data: {
++                clinicId: clinic.id,
++                amount: (invoice.amount_paid ?? invoice.amount_due ?? 0) / 100,
++                currency: (invoice.currency ?? 'brl').toUpperCase(),
++                status: 'PAID',
++                stripeId: invoice.id,
++                dueDate: invoice.due_date ? new Date(invoice.due_date * 1000) : undefined,
++              },
++            });
++          }
++        }
++        break;
++      }
++
++      case 'customer.subscription.updated':
++      case 'customer.subscription.created': {
++        const subscription = event.data.object as Stripe.Subscription;
++        const customerId = subscription.customer as string;
++        const clinic = await prisma.clinic.findUnique({ where: { stripeCustomerId: customerId } });
++        if (clinic) {
++          await prisma.clinic.update({
++            where: { id: clinic.id },
++            data: {
++              stripeSubscriptionId: subscription.id,
++              stripePriceId: subscription.items.data[0]?.price?.id ?? undefined,
++              seatCount: calculateSeatsFromSubscription(subscription),
++            },
++          });
++        }
++        break;
++      }
++
++      case 'customer.subscription.deleted': {
++        const subscription = event.data.object as Stripe.Subscription;
++        const customerId = subscription.customer as string;
++        const clinic = await prisma.clinic.findUnique({ where: { stripeCustomerId: customerId } });
++        if (clinic) {
++          await prisma.clinic.update({
++            where: { id: clinic.id },
++            data: { stripeSubscriptionId: null, stripePriceId: null, seatCount: 1 },
++          });
++        }
++        break;
++      }
++
++      default:
++        break;
++    }
++
++    return NextResponse.json({ received: true });
++  } catch (err) {
++    console.error('webhook error:', err);
++    return NextResponse.json({ error: 'webhook error' }, { status: 400 });
++  }
++}
++
++function calculateSeatsFromSubscription(subscription: Stripe.Subscription): number {
++  try {
++    const priceUser = process.env.STRIPE_PRICE_USER_MONTHLY!;
++    let seats = 1;
++    for (const item of subscription.items.data) {
++      if (item.price.id === priceUser) {
++        seats += item.quantity ?? 0;
++      }
++    }
++    return seats;
++  } catch (e) {
++    return 1;
++  }
++}
+diff --git a/app/dashboard/billing/page.tsx b/app/dashboard/billing/page.tsx
+new file mode 100644
+index 0000000..61cacca
+--- /dev/null
++++ b/app/dashboard/billing/page.tsx
+@@ -0,0 +1,107 @@
++import React from 'react';
++import { prisma } from '@/lib/prisma';
++import BuyPlanButton from '@/components/BuyPlanButton';
++
++type Props = { searchParams?: { [key: string]: string | undefined } };
++
++export default async function BillingPage({ searchParams }: Props) {
++  const clinicId = searchParams?.clinicId;
++  if (!clinicId) {
++    return (
++      <main className="min-h-screen bg-gray-900 text-gray-100 p-6">
++        <div className="max-w-4xl mx-auto">
++          <div className="rounded-2xl p-8 bg-gradient-to-br from-gray-800 via-gray-900 to-black shadow-lg border border-gray-800">
++            <h1 className="text-2xl font-semibold">Clínica VIP — Assinatura e Pagamentos</h1>
++            <p className="mt-3 text-gray-400">Nenhum <code className="bg-gray-800 px-2 py-0.5 rounded">clinicId</code> informado.</p>
++          </div>
++        </div>
++      </main>
++    );
++  }
++
++  const clinic = await prisma.clinic.findUnique({
++    where: { id: clinicId },
++    select: { id: true, name: true, stripeSubscriptionId: true, seatCount: true, stripePriceId: true }
++  });
++
++  if (!clinic) {
++    return (
++      <main className="min-h-screen bg-gray-900 text-gray-100 p-6">
++        <div className="max-w-4xl mx-auto">
++          <div className="rounded-2xl p-8 bg-gradient-to-br from-gray-800 via-gray-900 to-black shadow-lg border border-gray-800">
++            <h1 className="text-2xl font-semibold">Clínica VIP — Assinatura</h1>
++            <p className="mt-3 text-red-400">Clínica não encontrada (ID: {clinicId})</p>
++          </div>
++        </div>
++      </main>
++    );
++  }
++
++  const isActive = !!clinic.stripeSubscriptionId;
++
++  return (
++    <main className="min-h-screen bg-gray-900 text-gray-100 p-6">
++      <div className="max-w-4xl mx-auto">
++        <header className="mb-6 flex items-center justify-between">
++          <div>
++            <h1 className="text-2xl font-semibold">Clínica VIP</h1>
++            <p className="text-sm text-gray-400 mt-1">Gestão de assinaturas e faturamento</p>
++          </div>
++        </header>
++
++        <section className="rounded-2xl p-6 bg-gradient-to-br from-gray-800 to-gray-900 border border-gray-800 shadow">
++          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
++            <div>
++              <h2 className="text-lg font-medium">{clinic.name}</h2>
++              <p className="text-sm text-gray-400 mt-1">ID: {clinic.id}</p>
++            </div>
++
++            <div className="flex items-center gap-4">
++              <div className={`px-3 py-1 rounded-full text-sm font-medium ${isActive ? 'bg-emerald-600 text-black' : 'bg-gray-700 text-gray-200'}`}>
++                {isActive ? 'Ativo' : 'Inativo'}
++              </div>
++              <div className="text-sm text-gray-400">
++                Assentos: <span className="text-gray-100 font-medium">{clinic.seatCount ?? 1}</span>
++              </div>
++            </div>
++          </div>
++
++          <div className="mt-6 grid grid-cols-1 md:grid-cols-3 gap-4">
++            <div className="col-span-2 rounded-lg p-4 bg-gray-800 border border-gray-700">
++              <h3 className="text-sm text-gray-300 font-medium">Plano atual</h3>
++              <p className="mt-2 text-gray-200">
++                {isActive
++                  ? `Assinatura ativa • ${clinic.seatCount ?? 1} ${clinic.seatCount === 1 ? 'assento' : 'assentos'}`
++                  : 'Nenhuma assinatura ativa no momento.'}
++              </p>
++
++              <div className="mt-4">
++                <BuyPlanButton clinicId={clinic.id} currentSeats={clinic.seatCount ?? 1} />
++              </div>
++
++              <p className="mt-3 text-xs text-gray-500">
++                Ao clicar em Gerenciar Assinatura você será redirecionado ao Stripe Checkout seguro.
++              </p>
++            </div>
++
++            <aside className="rounded-lg p-4 bg-gradient-to-br from-black via-gray-800 to-gray-900 border border-gray-700">
++              <h4 className="text-sm text-gray-300 font-medium">Ações rápidas</h4>
++              <ul className="mt-3 text-sm text-gray-400 space-y-2">
++                <li>- Visualizar faturas</li>
++                <li>- Atualizar dados de pagamento</li>
++                <li>- Cancelar assinatura (via Stripe Dashboard)</li>
++              </ul>
++            </aside>
++          </div>
++        </section>
++
++        <section className="mt-6 text-sm text-gray-500">
++          <p>
++            Observação: este painel está integrado ao Stripe em <span className="font-medium">modo produção</span>. Garanta que suas chaves
++            `sk_live_...` e `whsec_live_...` estejam corretas no ambiente de produção.
++          </p>
++        </section>
++      </div>
++    </main>
++  );
++}
+diff --git a/app/globals.css b/app/globals.css
+new file mode 100644
+index 0000000..187f1b7
+--- /dev/null
++++ b/app/globals.css
+@@ -0,0 +1,6 @@
++@tailwind base;
++@tailwind components;
++@tailwind utilities;
++
++html, body, #__next { height: 100%; }
++body { @apply bg-gray-900 text-gray-100; }
+diff --git a/app/layout.tsx b/app/layout.tsx
+new file mode 100644
+index 0000000..bacba90
+--- /dev/null
++++ b/app/layout.tsx
+@@ -0,0 +1,17 @@
++import './globals.css'
++import React from 'react'
++
++export const metadata = {
++  title: 'Clínica VIP',
++  description: 'Gestão de Clínicas - Clínica VIP'
++}
++
++export default function RootLayout({ children }: { children: React.ReactNode }) {
++  return (
++    <html lang="pt-BR">
++      <body>
++        {children}
++      </body>
++    </html>
++  )
++}
+diff --git a/app/page.tsx b/app/page.tsx
+new file mode 100644
+index 0000000..dcd1540
+--- /dev/null
++++ b/app/page.tsx
+@@ -0,0 +1,10 @@
++export default function Home() {
++  return (
++    <main className="min-h-screen flex items-center justify-center">
++      <div className="max-w-3xl p-8 bg-gradient-to-br from-gray-800 to-black rounded-2xl shadow-lg">
++        <h1 className="text-3xl font-bold">Clínica VIP</h1>
++        <p className="mt-3 text-gray-400">SaaS de gestão de clínicas — painel e faturamento.</p>
++      </div>
++    </main>
++  )
++}
+diff --git a/components/BuyPlanButton.tsx b/components/BuyPlanButton.tsx
+new file mode 100644
+index 0000000..62ecea4
+--- /dev/null
++++ b/components/BuyPlanButton.tsx
+@@ -0,0 +1,52 @@
++'use client';
++import React, { useState } from 'react';
++
++type Props = { clinicId: string; currentSeats?: number };
++
++export default function BuyPlanButton({ clinicId, currentSeats = 1 }: Props) {
++  const [loading, setLoading] = useState(false);
++  const [error, setError] = useState<string | null>(null);
++
++  async function handleClick() {
++    setError(null);
++    setLoading(true);
++    try {
++      const wanted = prompt('Quantos assentos deseja (número inteiro)?', String(currentSeats));
++      if (!wanted) { setLoading(false); return; }
++      const seats = Math.max(1, parseInt(wanted || '1', 10));
++
++      const res = await fetch('/api/stripe/checkout', {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify({ clinicId, seats }),
++      });
++
++      const data = await res.json();
++      if (!res.ok) throw new Error(data.error || 'Falha ao criar sessão de checkout');
++
++      if (data.url) {
++        window.location.href = data.url;
++      } else {
++        throw new Error('URL de checkout não retornada.');
++      }
++    } catch (err: any) {
++      console.error('checkout error', err);
++      setError(err?.message ?? 'Erro desconhecido');
++      setLoading(false);
++    }
++  }
++
++  return (
++    <div>
++      <button onClick={handleClick} disabled={loading}
++        className="inline-flex items-center gap-3 px-4 py-2 rounded-lg bg-gradient-to-r from-purple-600 via-indigo-600 to-violet-700 hover:scale-[1.02] transform transition shadow-lg text-white font-medium">
++        {loading ? 'Redirecionando...' : 'Gerenciar Assinatura'}
++      </button>
++
++      {error && <p className="mt-2 text-sm text-red-400">Erro: {error}</p>}
++      <p className="mt-2 text-xs text-gray-400">
++        Depois do pagamento a Stripe enviará um webhook ao servidor — verifique que o endpoint de webhook esteja configurado.
++      </p>
++    </div>
++  );
++}
+diff --git a/infra/.github/workflows/deploy.yml b/infra/.github/workflows/deploy.yml
+new file mode 100644
+index 0000000..ff64530
+--- /dev/null
++++ b/infra/.github/workflows/deploy.yml
+@@ -0,0 +1,32 @@
++name: CI/CD
++
++on:
++  push:
++    branches: [ main ]
++
++jobs:
++  build-and-deploy:
++    runs-on: ubuntu-latest
++    steps:
++      - name: Checkout
++        uses: actions/checkout@v4
++
++      - name: Setup Node
++        uses: actions/setup-node@v4
++        with:
++          node-version: 18
++
++      - name: Install
++        run: npm ci
++        working-directory: saas-server
++
++      - name: Run tests
++        run: npm test
++        working-directory: saas-server
++
++      - name: Build
++        run: npm run build
++        working-directory: saas-server
++
++      - name: Deploy placeholder
++        run: echo "Ajuste o passo de deploy para sua infra (Cloud Run / ECS / Vercel)."
+diff --git a/lib/prisma.ts b/lib/prisma.ts
+new file mode 100644
+index 0000000..d71779b
+--- /dev/null
++++ b/lib/prisma.ts
+@@ -0,0 +1,9 @@
++import { PrismaClient } from '@prisma/client';
++
++declare global {
++  // eslint-disable-next-line no-var
++  var prisma: PrismaClient | undefined;
++}
++
++export const prisma = global.prisma || new PrismaClient();
++if (process.env.NODE_ENV !== 'production') global.prisma = prisma;
+diff --git a/lib/stripe-client.ts b/lib/stripe-client.ts
+new file mode 100644
+index 0000000..b6eaf79
+--- /dev/null
++++ b/lib/stripe-client.ts
+@@ -0,0 +1,10 @@
++export async function createCheckoutSession(clinicId: string, seats = 1) {
++  const res = await fetch('/api/stripe/checkout', {
++    method: 'POST',
++    headers: { 'Content-Type': 'application/json' },
++    body: JSON.stringify({ clinicId, seats }),
++  });
++  const data = await res.json();
++  if (!res.ok) throw new Error(data.error || 'Failed to create session');
++  return data.url as string;
++}
+diff --git a/mobile/src/billing.ts b/mobile/src/billing.ts
+new file mode 100644
+index 0000000..b122e71
+--- /dev/null
++++ b/mobile/src/billing.ts
+@@ -0,0 +1,13 @@
++import fetch from 'cross-fetch';
++import { getTenantId } from './tenant';
++
++export async function fetchBillingStatus(token: string) {
++  const tenantId = await getTenantId();
++  const res = await fetch(`${process.env.API_URL}/billing/status`, {
++    headers: {
++      Authorization: `Bearer ${token}`,
++      'x-tenant-id': tenantId
++    }
++  });
++  return res.json();
++}
+diff --git a/mobile/src/tenant.ts b/mobile/src/tenant.ts
+new file mode 100644
+index 0000000..6e1626f
+--- /dev/null
++++ b/mobile/src/tenant.ts
+@@ -0,0 +1,17 @@
++import AsyncStorage from '@react-native-async-storage/async-storage';
++
++export async function setTenantId(tenantId: string) {
++  await AsyncStorage.setItem('tenantId', tenantId);
++}
++
++export async function getTenantId() {
++  return await AsyncStorage.getItem('tenantId');
++}
++
++export function authHeaders(token?: string, tenantId?: string) {
++  return {
++    Authorization: token ? `Bearer ${token}` : undefined,
++    'x-tenant-id': tenantId,
++    'Content-Type': 'application/json'
++  };
++}
+diff --git a/next.config.js b/next.config.js
+new file mode 100644
+index 0000000..0e17b8e
+--- /dev/null
++++ b/next.config.js
+@@ -0,0 +1 @@
++export default { experimental: { appDir: true } };
+diff --git a/package.json b/package.json
+new file mode 100644
+index 0000000..c56e5bf
+--- /dev/null
++++ b/package.json
+@@ -0,0 +1,29 @@
++{
++  "name": "clinica-vip-saas",
++  "version": "0.1.0",
++  "private": true,
++  "scripts": {
++    "dev": "next dev",
++    "build": "next build",
++    "start": "next start",
++    "prisma:migrate": "prisma migrate dev --name init",
++    "prisma:seed": "ts-node --transpile-only prisma/seed.ts"
++  },
++  "dependencies": {
++    "@prisma/client": "^5.0.0",
++    "bcrypt": "^5.1.0",
++    "next": "^15.0.0",
++    "next-auth": "^5.0.0",
++    "react": "^19.0.0",
++    "react-dom": "^19.0.0",
++    "stripe": "^12.0.0"
++  },
++  "devDependencies": {
++    "prisma": "^5.0.0",
++    "tailwindcss": "^4.0.0",
++    "postcss": "^8.0.0",
++    "autoprefixer": "^10.0.0",
++    "ts-node": "^10.0.0",
++    "typescript": "^5.0.0"
++  }
++}
+\ No newline at end of file
+diff --git a/postcss.config.js b/postcss.config.js
+new file mode 100644
+index 0000000..9d496b5
+--- /dev/null
++++ b/postcss.config.js
+@@ -0,0 +1 @@
++module.exports = { plugins: { tailwindcss: {}, autoprefixer: {}, }, };
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+new file mode 100644
+index 0000000..5a32005
+--- /dev/null
++++ b/prisma/schema.prisma
+@@ -0,0 +1,78 @@
++generator client {
++  provider = "prisma-client-js"
++}
++
++datasource db {
++  provider = "postgresql"
++  url      = env("DATABASE_URL")
++  // For local development you can use SQLite by uncommenting below and changing DATABASE_URL accordingly.
++  // provider = "sqlite"
++  // url = "file:./dev.db"
++}
++
++model Clinic {
++  id                   String   @id @default(uuid())
++  name                 String
++  cnpj                 String?
++  address              String?
++  createdAt            DateTime @default(now())
++  users                User[]
++  patients             Patient[]
++  appointments         Appointment[]
++  stripeCustomerId     String?  @unique
++  stripeSubscriptionId String?
++  stripePriceId        String?
++  seatCount            Int      @default(1)
++}
++
++model User {
++  id        String   @id @default(uuid())
++  email     String   @unique
++  name      String?
++  role      String?
++  clinicId  String
++  clinic    Clinic   @relation(fields: [clinicId], references: [id])
++  password  String?
++  createdAt DateTime @default(now())
++}
++
++model Patient {
++  id         String   @id @default(uuid())
++  clinicId   String
++  clinic     Clinic   @relation(fields: [clinicId], references: [id])
++  name       String
++  cpf        String?
++  birthDate  DateTime?
++  phone      String?
++  email      String?
++  notes      String?
++  createdAt  DateTime @default(now())
++  appointments Appointment[]
++}
++
++model Appointment {
++  id          String   @id @default(uuid())
++  clinicId    String
++  clinic      Clinic   @relation(fields: [clinicId], references: [id])
++  patientId   String
++  patient     Patient  @relation(fields: [patientId], references: [id])
++  clinicianId String
++  clinician   User     @relation(fields: [clinicianId], references: [id])
++  startsAt    DateTime
++  endsAt      DateTime
++  status      String   @default("SCHEDULED")
++  notes       String?
++  createdAt   DateTime @default(now())
++}
++
++model Invoice {
++  id        String   @id @default(uuid())
++  clinicId  String
++  clinic    Clinic   @relation(fields: [clinicId], references: [id])
++  amount    Float
++  currency  String   @default("BRL")
++  status    String   @default("PENDING")
++  stripeId  String?
++  dueDate   DateTime?
++  createdAt DateTime @default(now())
++}
+diff --git a/prisma/seed.ts b/prisma/seed.ts
+new file mode 100644
+index 0000000..e7e20b0
+--- /dev/null
++++ b/prisma/seed.ts
+@@ -0,0 +1,24 @@
++import { PrismaClient } from '@prisma/client';
++import bcrypt from 'bcrypt';
++const prisma = new PrismaClient();
++
++async function main() {
++  const clinic = await prisma.clinic.create({
++    data: { name: 'Clínica VIP' }
++  });
++
++  const passwordHash = await bcrypt.hash('admin123', 10);
++  await prisma.user.create({
++    data: {
++      email: 'admin@clinicavip.com',
++      name: 'Admin Clínica VIP',
++      role: 'ADMIN',
++      password: passwordHash,
++      clinicId: clinic.id
++    }
++  });
++
++  console.log('Seed done. Clinic ID:', clinic.id);
++}
++
++main().catch(e => { console.error(e); process.exit(1); }).finally(async () => { await prisma.$disconnect(); });
+diff --git a/saas-server/package.json b/saas-server/package.json
+new file mode 100644
+index 0000000..b9eefc4
+--- /dev/null
++++ b/saas-server/package.json
+@@ -0,0 +1,33 @@
++{
++  "name": "saas-server",
++  "version": "0.1.0",
++  "private": true,
++  "scripts": {
++    "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
++    "build": "tsc -p tsconfig.json",
++    "start": "node dist/index.js",
++    "test": "jest"
++  },
++  "dependencies": {
++    "express": "^4.18.2",
++    "helmet": "^6.0.0",
++    "morgan": "^1.10.0",
++    "body-parser": "^1.20.2",
++    "stripe": "^11.0.0",
++    "jsonwebtoken": "^9.0.0",
++    "pg": "^8.10.0",
++    "knex": "^2.5.1",
++    "bcrypt": "^5.1.0",
++    "dotenv": "^16.0.3"
++  },
++  "devDependencies": {
++    "ts-node-dev": "^2.0.0",
++    "typescript": "^5.4.2",
++    "jest": "^29.5.0",
++    "ts-jest": "^29.1.0",
++    "supertest": "^6.3.3",
++    "@types/express": "^4.17.17",
++    "@types/jest": "^29.5.2",
++    "@types/node": "^18.16.0"
++  }
++}
+diff --git a/saas-server/src/audit/log.ts b/saas-server/src/audit/log.ts
+new file mode 100644
+index 0000000..6b1d86a
+--- /dev/null
++++ b/saas-server/src/audit/log.ts
+@@ -0,0 +1,18 @@
++import { db } from '../db/client';
++
++export default async function auditLog(action: string, payload: any = {}) {
++  try {
++    const record = {
++      clinic_id: payload.clinicId || null,
++      user_id: payload.userId || null,
++      action,
++      resource_type: payload.resourceType || null,
++      resource_id: payload.resourceId || null,
++      payload: JSON.stringify(payload),
++      created_at: new Date()
++    };
++    await db('audit_logs').insert(record);
++  } catch (err) {
++    console.error('auditLog error', err);
++  }
++}
+diff --git a/saas-server/src/controllers/appointments.ts b/saas-server/src/controllers/appointments.ts
+new file mode 100644
+index 0000000..16a5197
+--- /dev/null
++++ b/saas-server/src/controllers/appointments.ts
+@@ -0,0 +1,44 @@
++import { Request, Response } from 'express';
++import { db } from '../db/client';
++import auditLog from '../audit/log';
++
++export async function createAppointment(req: Request, res: Response) {
++  const tenantId = req.tenantId;
++  const { professionalId, patientId, start, end, metadata } = req.body;
++  if (!tenantId) return res.status(400).json({ error: 'tenantId não informado' });
++
++  const startDate = new Date(start);
++  const endDate = new Date(end);
++  if (startDate >= endDate) return res.status(400).json({ error: 'Intervalo inválido' });
++
++  const conflicts = await db('appointments')
++    .where({ clinic_id: tenantId, professional_id: professionalId })
++    .andWhere(function () {
++      // @ts-ignore
++      this.whereBetween('start', [startDate, endDate]).orWhereBetween('end', [startDate, endDate]).orWhere(function() {
++        // @ts-ignore
++        this.where('start', '<=', startDate).andWhere('end', '>=', endDate);
++      });
++    })
++    .select();
++
++  if (conflicts.length > 0) {
++    return res.status(409).json({ error: 'Conflito de horário', conflicts });
++  }
++
++  const [row] = await db('appointments').insert({
++    clinic_id: tenantId,
++    professional_id: professionalId,
++    patient_id: patientId,
++    start: startDate,
++    end: endDate,
++    status: 'scheduled',
++    metadata: metadata || {},
++    created_by: req.user?.id || null,
++    created_at: new Date()
++  }).returning('*');
++
++  await auditLog('appointment.created', { clinicId: tenantId, appointmentId: row.id, by: req.user?.id });
++
++  return res.json({ ok: true, appointment: row });
++}
+diff --git a/saas-server/src/controllers/billing.ts b/saas-server/src/controllers/billing.ts
+new file mode 100644
+index 0000000..e78936d
+--- /dev/null
++++ b/saas-server/src/controllers/billing.ts
+@@ -0,0 +1,42 @@
++import { Request, Response } from 'express';
++import Stripe from 'stripe';
++import auditLog from '../audit/log';
++
++const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || '', { apiVersion: '2022-11-15' });
++
++export async function stripeWebhookHandler(req: Request, res: Response) {
++  const sig = req.header('stripe-signature') || '';
++  const endpointSecret = process.env.STRIPE_WEBHOOK_SECRET || '';
++  let event: Stripe.Event;
++
++  try {
++    event = stripe.webhooks.constructEvent((req as any).rawBody || req.body, sig, endpointSecret);
++  } catch (err: any) {
++    console.error('Webhook signature verification failed', err);
++    return res.status(400).send(`Webhook Error: ${err.message}`);
++  }
++
++  try {
++    switch (event.type) {
++      case 'invoice.paid':
++        {
++          const invoice = event.data.object as Stripe.Invoice;
++          await auditLog('stripe.invoice.paid', { invoice_id: invoice.id, customer: invoice.customer });
++        }
++        break;
++      case 'customer.subscription.updated':
++      case 'customer.subscription.deleted':
++        {
++          const sub = event.data.object as Stripe.Subscription;
++          await auditLog('stripe.subscription.updated', { subscription: sub.id, status: sub.status });
++        }
++        break;
++      default:
++        console.log('Unhandled stripe event', event.type);
++    }
++    res.json({ received: true });
++  } catch (err) {
++    console.error('Error processing webhook', err);
++    res.status(500).send();
++  }
++}
+diff --git a/saas-server/src/controllers/invites.ts b/saas-server/src/controllers/invites.ts
+new file mode 100644
+index 0000000..7c10078
+--- /dev/null
++++ b/saas-server/src/controllers/invites.ts
+@@ -0,0 +1,31 @@
++import { Request, Response } from 'express';
++import jwt from 'jsonwebtoken';
++import { createUserInviteRecord } from '../services/inviteStore';
++import { sendInviteEmail } from '../services/email';
++import auditLog from '../audit/log';
++
++const INVITE_SECRET = process.env.INVITE_JWT_SECRET || 'placeholder_invite_secret';
++
++export async function createInvite(req: Request, res: Response) {
++  const { email, role, clinicId } = req.body;
++  if (!email || !role || !clinicId) return res.status(400).json({ error: 'email, role e clinicId são obrigatórios' });
++
++  const token = jwt.sign({ email, role, clinicId }, INVITE_SECRET, { expiresIn: '72h' });
++  await createUserInviteRecord({ email, role, clinicId, token, expiresAt: Date.now() + 72 * 3600 * 1000 });
++  await sendInviteEmail(email, token, { clinicId });
++
++  await auditLog('invite.created', { email, clinicId, role });
++
++  return res.json({ ok: true });
++}
++
++export async function acceptInvite(req: Request, res: Response) {
++  const { token, name, password } = req.body;
++  try {
++    const payload: any = jwt.verify(token, INVITE_SECRET);
++    await auditLog('invite.accepted', { email: payload.email, clinicId: payload.clinicId });
++    return res.json({ ok: true });
++  } catch (err) {
++    return res.status(400).json({ error: 'Token inválido ou expirado' });
++  }
++}
+diff --git a/saas-server/src/controllers/tenants.ts b/saas-server/src/controllers/tenants.ts
+new file mode 100644
+index 0000000..8f9de5f
+--- /dev/null
++++ b/saas-server/src/controllers/tenants.ts
+@@ -0,0 +1,18 @@
++import { v4 as uuidv4 } from 'uuid';
++import { db } from '../db/client';
++import { createStripeCustomerAndSubscription } from '../services/stripe';
++import { sendWelcomeEmail } from '../services/email';
++import auditLog from '../audit/log';
++
++export async function provisionTenant(payload: any) {
++  const { name, ownerEmail, timezone, planId } = payload;
++  const id = uuidv4();
++  const clinic = { id, name, subdomain: id, timezone, metadata: {}, created_at: new Date() };
++  await db('clinics').insert(clinic);
++  const ownerId = uuidv4();
++  await db('users').insert({ id: ownerId, clinic_id: id, email: ownerEmail, name: 'Owner', role: 'owner', created_at: new Date() });
++  const stripeRes = await createStripeCustomerAndSubscription({ email: ownerEmail, clinicId: id, planId });
++  await sendWelcomeEmail(ownerEmail, { clinicName: name, subdomain: clinic.subdomain });
++  await auditLog('tenant.provision', { clinicId: id, ownerId, planId });
++  return { ok: true, clinicId: id, stripe: stripeRes };
++}
+diff --git a/saas-server/src/db/client.ts b/saas-server/src/db/client.ts
+new file mode 100644
+index 0000000..4fce057
+--- /dev/null
++++ b/saas-server/src/db/client.ts
+@@ -0,0 +1,16 @@
++import knex from 'knex';
++import dotenv from 'dotenv';
++dotenv.config();
++
++export let db: knex.Knex;
++
++export async function initDb() {
++  if (!db) {
++    db = knex({
++      client: 'pg',
++      connection: process.env.DATABASE_URL,
++      pool: { min: 2, max: 10 }
++    });
++    console.log('DB init');
++  }
++}
+diff --git a/saas-server/src/index.ts b/saas-server/src/index.ts
+new file mode 100644
+index 0000000..ad847fa
+--- /dev/null
++++ b/saas-server/src/index.ts
+@@ -0,0 +1,49 @@
++import express from 'express';
++import helmet from 'helmet';
++import morgan from 'morgan';
++import bodyParser from 'body-parser';
++import tenantMiddleware from './middleware/tenant';
++import authMiddleware from './middleware/auth';
++import rbacMiddleware from './middleware/rbac';
++import tenantsRouter from './routes/tenants';
++import billingRouter from './routes/billing';
++import invitesRouter from './routes/invites';
++import appointmentsRouter from './routes/appointments';
++import webhooksRouter from './routes/webhooks';
++import { initDb } from './db/client';
++import { initStripe } from './services/stripe';
++
++const PORT = process.env.PORT || 8080;
++
++async function main() {
++  await initDb();
++  initStripe(process.env.STRIPE_SECRET_KEY || '');
++
++  const app = express();
++  app.use(helmet());
++  app.use(morgan('combined'));
++  app.use(bodyParser.json({ limit: '1mb' }));
++
++  // Middleware global: extrai tenantId do header/subdomain/jwt
++  app.use(tenantMiddleware);
++
++  // Rotas públicas
++  app.use('/webhooks/stripe', webhooksRouter);
++
++  // Rotas autenticadas
++  app.use('/tenants', authMiddleware, tenantsRouter);
++  app.use('/billing', authMiddleware, billingRouter);
++  app.use('/invites', authMiddleware, invitesRouter);
++  app.use('/appointments', authMiddleware, rbacMiddleware(['admin','professional','assistant','patient']), appointmentsRouter);
++
++  app.get('/health', (_, res) => res.json({ ok: true, timestamp: Date.now() }));
++
++  app.listen(PORT, () => {
++    console.log(`saas-server listening on port ${PORT}`);
++  });
++}
++
++main().catch(err => {
++  console.error('Startup error', err);
++  process.exit(1);
++});
+diff --git a/saas-server/src/middleware/auth.ts b/saas-server/src/middleware/auth.ts
+new file mode 100644
+index 0000000..066f214
+--- /dev/null
++++ b/saas-server/src/middleware/auth.ts
+@@ -0,0 +1,9 @@
++import { Request, Response, NextFunction } from 'express';
++
++// Middleware de autenticação simples (placeholder)
++export default function authMiddleware(req: Request, res: Response, next: NextFunction) {
++  const auth = req.header('authorization');
++  if (!auth) return res.status(401).json({ error: 'Unauthorized' });
++  req.user = { id: 'demo-user', email: 'demo@example.com', role: 'admin' };
++  return next();
++}
+diff --git a/saas-server/src/middleware/rbac.ts b/saas-server/src/middleware/rbac.ts
+new file mode 100644
+index 0000000..8b833d3
+--- /dev/null
++++ b/saas-server/src/middleware/rbac.ts
+@@ -0,0 +1,10 @@
++import { Request, Response, NextFunction } from 'express';
++
++export default function rbac(allowedRoles: string[]) {
++  return (req: Request, res: Response, next: NextFunction) => {
++    const user = req.user;
++    if (!user) return res.status(401).json({ error: 'Unauthorized' });
++    if (allowedRoles.includes(user.role) || user.role === 'owner' || user.role === 'platform_admin') return next();
++    return res.status(403).json({ error: 'Forbidden' });
++  };
++}
+diff --git a/saas-server/src/middleware/tenant.ts b/saas-server/src/middleware/tenant.ts
+new file mode 100644
+index 0000000..97ac368
+--- /dev/null
++++ b/saas-server/src/middleware/tenant.ts
+@@ -0,0 +1,36 @@
++import { Request, Response, NextFunction } from 'express';
++
++declare global {
++  namespace Express {
++    interface Request {
++      tenantId?: string;
++      tenant?: any;
++      user?: any;
++    }
++  }
++}
++
++export default async function tenantMiddleware(req: Request, res: Response, next: NextFunction) {
++  try {
++    const headerTenant = req.header('x-tenant-id');
++    if (headerTenant) {
++      req.tenantId = headerTenant;
++      return next();
++    }
++
++    const host = req.headers.host;
++    if (host) {
++      const parts = host.split('.');
++      if (parts.length > 2) {
++        const subdomain = parts[0];
++        req.tenantId = subdomain;
++        return next();
++      }
++    }
++
++    return next();
++  } catch (err) {
++    console.error('tenantMiddleware error', err);
++    return res.status(500).json({ error: 'Erro ao resolver tenant' });
++  }
++}
+diff --git a/saas-server/src/routes/appointments.ts b/saas-server/src/routes/appointments.ts
+new file mode 100644
+index 0000000..7c7b079
+--- /dev/null
++++ b/saas-server/src/routes/appointments.ts
+@@ -0,0 +1,8 @@
++import express from 'express';
++import { createAppointment } from '../controllers/appointments';
++
++const router = express.Router();
++
++router.post('/', createAppointment);
++
++export default router;
+diff --git a/saas-server/src/routes/billing.ts b/saas-server/src/routes/billing.ts
+new file mode 100644
+index 0000000..6ca2ecc
+--- /dev/null
++++ b/saas-server/src/routes/billing.ts
+@@ -0,0 +1,8 @@
++import express from 'express';
++import { stripeWebhookHandler } from '../controllers/billing';
++
++const router = express.Router();
++
++router.post('/webhook', stripeWebhookHandler);
++
++export default router;
+diff --git a/saas-server/src/routes/invites.ts b/saas-server/src/routes/invites.ts
+new file mode 100644
+index 0000000..7260f3a
+--- /dev/null
++++ b/saas-server/src/routes/invites.ts
+@@ -0,0 +1,9 @@
++import express from 'express';
++import { createInvite, acceptInvite } from '../controllers/invites';
++
++const router = express.Router();
++
++router.post('/', createInvite);
++router.post('/accept', acceptInvite);
++
++export default router;
+diff --git a/saas-server/src/routes/tenants.ts b/saas-server/src/routes/tenants.ts
+new file mode 100644
+index 0000000..020cdc4
+--- /dev/null
++++ b/saas-server/src/routes/tenants.ts
+@@ -0,0 +1,17 @@
++import express from 'express';
++import { provisionTenant } from '../controllers/tenants';
++
++const router = express.Router();
++
++router.post('/provision', async (req, res) => {
++  try {
++    const payload = req.body;
++    const result = await provisionTenant(payload);
++    res.json(result);
++  } catch (err: any) {
++    console.error('provision error', err);
++    res.status(500).json({ error: err.message || 'Erro ao provisionar tenant' });
++  }
++});
++
++export default router;
+diff --git a/saas-server/src/routes/webhooks.ts b/saas-server/src/routes/webhooks.ts
+new file mode 100644
+index 0000000..f98ef2e
+--- /dev/null
++++ b/saas-server/src/routes/webhooks.ts
+@@ -0,0 +1,8 @@
++import express from 'express';
++import { stripeWebhookHandler } from '../controllers/billing';
++
++const router = express.Router();
++
++router.post('/stripe', stripeWebhookHandler);
++
++export default router;
+diff --git a/saas-server/src/services/email.ts b/saas-server/src/services/email.ts
+new file mode 100644
+index 0000000..18e969f
+--- /dev/null
++++ b/saas-server/src/services/email.ts
+@@ -0,0 +1,7 @@
++export async function sendInviteEmail(email: string, token: string, opts: any) {
++  console.log(`Enviar invite para ${email} com token ${token}`);
++}
++
++export async function sendWelcomeEmail(email: string, data: any) {
++  console.log(`Bem-vindo ${email} - ${JSON.stringify(data)}`);
++}
+diff --git a/saas-server/src/services/inviteStore.ts b/saas-server/src/services/inviteStore.ts
+new file mode 100644
+index 0000000..eeb5e6d
+--- /dev/null
++++ b/saas-server/src/services/inviteStore.ts
+@@ -0,0 +1,3 @@
++export async function createUserInviteRecord(record: any) {
++  console.log('Gravar invite: ', record.email);
++}
+diff --git a/saas-server/src/services/stripe.ts b/saas-server/src/services/stripe.ts
+new file mode 100644
+index 0000000..07dac7c
+--- /dev/null
++++ b/saas-server/src/services/stripe.ts
+@@ -0,0 +1,17 @@
++import Stripe from 'stripe';
++
++let stripe: Stripe | null = null;
++
++export function initStripe(key: string) {
++  stripe = new Stripe(key, { apiVersion: '2022-11-15' });
++}
++
++export async function createStripeCustomerAndSubscription(opts: any) {
++  if (!stripe) throw new Error('Stripe não inicializado');
++  const customer = await stripe.customers.create({ email: opts.email, metadata: { clinicId: opts.clinicId } });
++  let subscription = null;
++  if (opts.planId) {
++    subscription = await stripe.subscriptions.create({ customer: customer.id, items: [{ price: opts.planId }], trial_period_days: 14 });
++  }
++  return { customer, subscription };
++}
+diff --git a/scripts/migrate-firestore-to-postgres.ts b/scripts/migrate-firestore-to-postgres.ts
+new file mode 100644
+index 0000000..ffc8f42
+--- /dev/null
++++ b/scripts/migrate-firestore-to-postgres.ts
+@@ -0,0 +1,27 @@
++// scripts/migrate-firestore-to-postgres.ts
++import admin from 'firebase-admin';
++import { Client } from 'pg';
++import dotenv from 'dotenv';
++dotenv.config();
++
++async function run() {
++  admin.initializeApp({ credential: admin.credential.applicationDefault() });
++  const firestore = admin.firestore();
++  const pg = new Client({ connectionString: process.env.DATABASE_URL });
++  await pg.connect();
++
++  const clinicsSnap = await firestore.collection('clinics').get();
++  for (const clinicDoc of clinicsSnap.docs) {
++    const clinic = clinicDoc.data();
++    await pg.query('INSERT INTO clinics (id, name, subdomain, metadata, created_at) VALUES ($1,$2,$3,$4,NOW()) ON CONFLICT DO NOTHING', [clinicDoc.id, clinic.name, clinic.subdomain || clinicDoc.id, JSON.stringify(clinic.metadata || {})]);
++    const usersSnap = await clinicDoc.ref.collection('users').get();
++    for (const udoc of usersSnap.docs) {
++      const u = udoc.data();
++      await pg.query('INSERT INTO users (id, clinic_id, email, name, role, created_at) VALUES ($1,$2,$3,$4,$5,NOW()) ON CONFLICT DO NOTHING', [udoc.id, clinicDoc.id, u.email, u.name, u.role]);
++    }
++  }
++  await pg.end();
++  console.log('Migração finalizada');
++}
++
++run().catch(err => { console.error(err); process.exit(1); });
+diff --git a/scripts/seed-demo.ts b/scripts/seed-demo.ts
+new file mode 100644
+index 0000000..19e6f50
+--- /dev/null
++++ b/scripts/seed-demo.ts
+@@ -0,0 +1,26 @@
++// scripts/seed-demo.ts
++import { v4 as uuidv4 } from 'uuid';
++import { Client } from 'pg';
++import dotenv from 'dotenv';
++dotenv.config();
++
++async function run() {
++  const pg = new Client({ connectionString: process.env.DATABASE_URL });
++  await pg.connect();
++  const clinicId = uuidv4();
++  await pg.query('INSERT INTO clinics (id, name, subdomain, created_at) VALUES ($1,$2,$3,NOW())', [clinicId, 'Demo Clinic', 'demo-clinic']);
++  const prof1 = uuidv4();
++  const prof2 = uuidv4();
++  const pat1 = uuidv4();
++  const pat2 = uuidv4();
++  const pat3 = uuidv4();
++  await pg.query('INSERT INTO users (id, clinic_id, email, name, role, created_at) VALUES ($1,$2,$3,$4,$5,NOW())', [prof1, clinicId, 'med1@demo.com', 'Dr. A', 'professional']);
++  await pg.query('INSERT INTO users (id, clinic_id, email, name, role, created_at) VALUES ($1,$2,$3,$4,$5,NOW())', [prof2, clinicId, 'med2@demo.com', 'Dr. B', 'professional']);
++  await pg.query('INSERT INTO users (id, clinic_id, email, name, role, created_at) VALUES ($1,$2,$3,$4,$5,NOW())', [pat1, clinicId, 'pat1@demo.com', 'Paciente 1', 'patient']);
++  await pg.query('INSERT INTO users (id, clinic_id, email, name, role, created_at) VALUES ($1,$2,$3,$4,$5,NOW())', [pat2, clinicId, 'pat2@demo.com', 'Paciente 2', 'patient']);
++  await pg.query('INSERT INTO users (id, clinic_id, email, name, role, created_at) VALUES ($1,$2,$3,$4,$5,NOW())', [pat3, clinicId, 'pat3@demo.com', 'Paciente 3', 'patient']);
++  console.log('Seed rodado para clinic', clinicId);
++  await pg.end();
++}
++
++run().catch(err => { console.error(err); process.exit(1); });
+diff --git a/tailwind.config.js b/tailwind.config.js
+new file mode 100644
+index 0000000..9d8e059
+--- /dev/null
++++ b/tailwind.config.js
+@@ -0,0 +1,5 @@
++module.exports = {
++  content: ['./app/**/*.{ts,tsx,js,jsx}', './components/**/*.{ts,tsx,js,jsx}'],
++  theme: { extend: {} },
++  plugins: [],
++};
+diff --git a/web-dashboard/pages/_app.tsx b/web-dashboard/pages/_app.tsx
+new file mode 100644
+index 0000000..662c310
+--- /dev/null
++++ b/web-dashboard/pages/_app.tsx
+@@ -0,0 +1,11 @@
++import '../styles/globals.css';
++import { AppProps } from 'next/app';
++import { SessionProvider } from 'next-auth/react';
++
++export default function MyApp({ Component, pageProps }: AppProps) {
++  return (
++    <SessionProvider session={(pageProps as any).session}>
++      <Component {...pageProps} />
++    </SessionProvider>
++  );
++}
+diff --git a/web-dashboard/pages/owner/dashboard.tsx b/web-dashboard/pages/owner/dashboard.tsx
+new file mode 100644
+index 0000000..fcca14e
+--- /dev/null
++++ b/web-dashboard/pages/owner/dashboard.tsx
+@@ -0,0 +1,17 @@
++import React from 'react';
++import useSWR from 'swr';
++import fetcher from '../../utils/fetcher';
++
++export default function OwnerDashboard() {
++  const { data, error } = useSWR('/api/owner/metrics', fetcher);
++  if (error) return <div>Erro ao carregar métricas</div>;
++  if (!data) return <div>Carregando...</div>;
++  return (
++    <div>
++      <h1>Painel da Plataforma</h1>
++      <div>MRR: {data.mrr}</div>
++      <div>Número de clinics: {data.tenantsCount}</div>
++      <div>Churn mensal: {data.churn}</div>
++    </div>
++  );
++}
+diff --git a/web-dashboard/utils/fetcher.ts b/web-dashboard/utils/fetcher.ts
+new file mode 100644
+index 0000000..96b2088
+--- /dev/null
++++ b/web-dashboard/utils/fetcher.ts
+@@ -0,0 +1,4 @@
++export default async function fetcher(url: string) {
++  const res = await fetch(url);
++  return res.json();
++}
